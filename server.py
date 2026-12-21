@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run
 # /// script
 # dependencies = [
-#   "mcp[cli]>=1.25.0",
+#   "mcp[cli]>=2.4.0",
 #   "requests>=2.32.5",
 # ]
 # ///
@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 import requests
 from requests.auth import HTTPBasicAuth
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 
 def _sanitize(s: Optional[str]) -> Optional[str]:
@@ -26,7 +26,7 @@ def _sanitize(s: Optional[str]) -> Optional[str]:
 
 OPENGROK_BASE_URL = os.environ.get("OPENGROK_BASE_URL", "http://localhost:8080/source")
 
-mcp = FastMCP("OpenGrokMCP")
+mcp = MCPServer("OpenGrokMCP")
 
 def _og_basic_auth() -> HTTPBasicAuth:
     """Return HTTPBasicAuth from ~/.netrc for the OpenGrok host.
