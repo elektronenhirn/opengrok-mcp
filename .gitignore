@@ -13,3 +13,6 @@ wheels/
 .uv
 uv.lock
 .python-version
+
+# misc
+server.log

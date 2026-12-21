@@ -6,11 +6,15 @@
 # ]
 # ///
 
+import argparse
+from functools import wraps
 import html
+import logging
 import netrc
 import os
 import re
-from typing import List, Optional
+from time import perf_counter
+from typing import Callable, List, Optional, ParamSpec, TypeVar
 from urllib.parse import urlparse
 
 import requests
@@ -27,6 +31,35 @@ def _sanitize(s: Optional[str]) -> Optional[str]:
 OPENGROK_BASE_URL = os.environ.get("OPENGROK_BASE_URL", "http://localhost:8080/source")
 
 mcp = MCPServer("OpenGrokMCP")
+logger = logging.getLogger(__name__)
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _log_mcp_operation(func: Callable[P, R]) -> Callable[P, R]:
+    @wraps(func)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        operation = func.__name__
+        started_at = perf_counter()
+        logger.info("MCP operation started: %s", operation)
+        try:
+            result = func(*args, **kwargs)
+        except Exception:
+            logger.exception(
+                "MCP operation failed: %s (%.3fs)",
+                operation,
+                perf_counter() - started_at,
+            )
+            raise
+        logger.info(
+            "MCP operation completed: %s (%.3fs)",
+            operation,
+            perf_counter() - started_at,
+        )
+        return result
+
+    return wrapper
 
 def _og_basic_auth() -> HTTPBasicAuth:
     """Return HTTPBasicAuth from ~/.netrc for the OpenGrok host.
@@ -60,6 +93,37 @@ def _og_basic_auth() -> HTTPBasicAuth:
 def _og_url(path: str) -> str:
     # path is something similar to /api/v1/search
     return OPENGROK_BASE_URL.rstrip("/") + path
+
+
+def _log_http_request(response: requests.Response) -> None:
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+
+    request = response.request
+    logger.debug(
+        "HTTP request: %s %s\nBody: %r",
+        request.method,
+        request.url,
+        request.body,
+    )
+
+
+def _log_http_response(
+    response: requests.Response,
+    body: Optional[str] = None,
+    body_description: str = "body",
+) -> None:
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+
+    if body is None:
+        body = response.text
+    logger.debug(
+        "HTTP response: %s\n%s:\n%s",
+        response.status_code,
+        body_description,
+        body,
+    )
 
 
 def search_code_raw(
@@ -96,6 +160,8 @@ def search_code_raw(
         params=params,
         timeout=30
     )
+    _log_http_request(resp)
+    _log_http_response(resp)
     resp.raise_for_status()
     data = resp.json()
 
@@ -140,6 +206,7 @@ def build_clickable_url(project, path, line_num) -> str:
 
 
 @mcp.tool()
+@_log_mcp_operation
 def search_references(
     symbol: str,
     project: Optional[str] = None,
@@ -165,6 +232,7 @@ def search_references(
     )
 
 @mcp.tool()
+@_log_mcp_operation
 def search_defs(
     symbol: str,
     project: Optional[str] = None,
@@ -190,6 +258,7 @@ def search_defs(
     )
 
 @mcp.tool()
+@_log_mcp_operation
 def search_full(
     query: str,
     project: Optional[str] = None,
@@ -215,6 +284,7 @@ def search_full(
     )
 
 @mcp.tool()
+@_log_mcp_operation
 def get_file_snippet(
     project: str,
     path: str,
@@ -239,6 +309,9 @@ def get_file_snippet(
         timeout=30,
         stream=True,
     )
+    _log_http_request(resp)
+    if resp.status_code >= 400 and logger.isEnabledFor(logging.DEBUG):
+        _log_http_response(resp)
     resp.raise_for_status()
 
     # Stream line-by-line; stop as soon as we have read past end_line so we
@@ -249,6 +322,11 @@ def get_file_snippet(
         all_lines.append(raw_line if raw_line is not None else "")
         if len(all_lines) >= end_line:
             break
+    _log_http_response(
+        resp,
+        "\n".join(all_lines),
+        body_description="body read before stopping the stream",
+    )
     resp.close()
 
     total_lines_read = len(all_lines)
@@ -263,6 +341,7 @@ def get_file_snippet(
     return header + "\n".join(numbered)
 
 @mcp.tool()
+@_log_mcp_operation
 def list_projects() -> str:
     """
     List all available OpenGrok projects.
@@ -273,6 +352,8 @@ def list_projects() -> str:
         auth=_og_basic_auth(),
         timeout=30,
     )
+    _log_http_request(resp)
+    _log_http_response(resp)
 
     # If API returns 401 (requires bearer token), fall back to HTML scraping
     if resp.status_code == 401:
@@ -298,6 +379,8 @@ def _list_projects_from_html() -> List[str]:
         auth=_og_basic_auth(),
         timeout=30,
     )
+    _log_http_request(resp)
+    _log_http_response(resp)
     resp.raise_for_status()
 
     # Extract project names from xref links on the main page
@@ -308,4 +391,25 @@ def _list_projects_from_html() -> List[str]:
 #print(hits)
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="OpenGrok MCP server")
+    parser.add_argument(
+        "-d",
+        "--debug",
+        action="store_true",
+        help="Enable debug logs, including HTTP request and response bodies",
+    )
+    parser.add_argument(
+        "--log-file",
+        default="server.log",
+        help="Path to the log file (default: server.log)",
+    )
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        filename=args.log_file,
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
+    )
+    logger.info("Starting OpenGrok MCP server")
     mcp.run()
